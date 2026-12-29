@@ -1,0 +1,220 @@
+//! pagecheck — a completeness gate for scanned documents.
+//!
+//! Before an old paper file is archived, pagecheck inspects the raw scan and
+//! answers one question per document: can I trust this capture is whole?
+//! It returns a conservative three-state verdict (COMPLETE / INCOMPLETE /
+//! UNKNOWN) and a human review queue — it never claims COMPLETE without proof.
+
+mod checks;
+mod document;
+mod model;
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use clap::Parser;
+use serde::Serialize;
+
+use checks::Thresholds;
+use model::{DocumentReport, Issue, PageReport, Verdict};
+
+#[derive(Parser)]
+#[command(
+    name = "pagecheck",
+    version,
+    about = "Completeness gate for scanned documents — prove the scan is whole before you archive."
+)]
+struct Cli {
+    /// Directory of scans. Each sub-directory is treated as a separate document;
+    /// a directory of loose images is treated as one document.
+    path: PathBuf,
+    /// Emit machine-readable JSON instead of the text report.
+    #[arg(long)]
+    json: bool,
+    /// List every page, not only the flagged ones.
+    #[arg(long)]
+    verbose: bool,
+    /// Minimum acceptable pixel count on the short side of a page.
+    #[arg(long, value_name = "PX")]
+    min_side_px: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    complete: usize,
+    incomplete: usize,
+    unknown: usize,
+}
+
+#[derive(Serialize)]
+struct Report {
+    tool: &'static str,
+    version: &'static str,
+    summary: Summary,
+    documents: Vec<DocumentReport>,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    let mut thresholds = Thresholds::default();
+    if let Some(px) = cli.min_side_px {
+        thresholds.min_side_px = px;
+    }
+
+    let docs = document::discover(&cli.path)?;
+    let reports: Vec<DocumentReport> = docs
+        .iter()
+        .map(|d| check_document(d, &thresholds))
+        .collect();
+
+    let summary = Summary {
+        complete: count(&reports, Verdict::Complete),
+        incomplete: count(&reports, Verdict::Incomplete),
+        unknown: count(&reports, Verdict::Unknown),
+    };
+
+    if cli.json {
+        let report = Report {
+            tool: "pagecheck",
+            version: env!("CARGO_PKG_VERSION"),
+            summary,
+            documents: reports,
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_text(&reports, &summary, cli.verbose);
+    }
+    Ok(())
+}
+
+fn count(reports: &[DocumentReport], v: Verdict) -> usize {
+    reports.iter().filter(|r| r.verdict == v).count()
+}
+
+/// Inspect every page of a document, then run the cross-page duplicate pass.
+fn check_document(doc: &document::Document, t: &Thresholds) -> DocumentReport {
+    let mut pages = Vec::with_capacity(doc.pages.len());
+    let mut hashes = Vec::with_capacity(doc.pages.len());
+    for page_path in &doc.pages {
+        let (report, hash) = check_page(page_path, t);
+        pages.push(report);
+        hashes.push(hash);
+    }
+    mark_duplicates(&mut pages, &hashes, t);
+    DocumentReport::new(doc.name.clone(), pages)
+}
+
+fn check_page(path: &Path, t: &Thresholds) -> (PageReport, Option<[u64; 4]>) {
+    let file = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("?")
+        .to_string();
+
+    let img = match image::open(path) {
+        Ok(i) => i,
+        Err(e) => {
+            return (
+                PageReport {
+                    file,
+                    issues: vec![Issue::Unreadable {
+                        reason: e.to_string(),
+                    }],
+                },
+                None,
+            );
+        }
+    };
+
+    let gray = img.to_luma8();
+    let mut issues = Vec::new();
+
+    // A blank page is reported, and we skip hashing it so blanks don't get
+    // cross-flagged as duplicates of one another.
+    let blank = checks::is_blank(&gray, t);
+    if let Some(ratio) = blank {
+        issues.push(Issue::Blank { ink_ratio: ratio });
+    }
+    if let Some((w, h)) = checks::low_resolution(&img, t) {
+        issues.push(Issue::LowResolution {
+            width: w,
+            height: h,
+        });
+    }
+    let edges = checks::crop_edges(&gray, t);
+    if !edges.is_empty() {
+        issues.push(Issue::PossibleCrop { edges });
+    }
+
+    let hash = if blank.is_some() {
+        None
+    } else {
+        Some(checks::average_hash(&img))
+    };
+    (PageReport { file, issues }, hash)
+}
+
+/// Flag each page that is near-identical to an earlier page in the document.
+fn mark_duplicates(pages: &mut [PageReport], hashes: &[Option<[u64; 4]>], t: &Thresholds) {
+    for i in 0..pages.len() {
+        let Some(hi) = hashes[i] else { continue };
+        for j in 0..i {
+            if let Some(hj) = hashes[j]
+                && checks::hash_distance(&hi, &hj) <= t.dup_max_distance
+            {
+                let of = pages[j].file.clone();
+                pages[i].issues.push(Issue::Duplicate { of });
+                break;
+            }
+        }
+    }
+}
+
+fn print_text(reports: &[DocumentReport], summary: &Summary, verbose: bool) {
+    println!("pagecheck — {} document(s)\n", reports.len());
+
+    for r in reports {
+        let note = match r.verdict {
+            Verdict::Unknown => "  — no defects found; completeness not verified",
+            _ => "",
+        };
+        println!(
+            "[{}] {}  ({} page(s)){}",
+            r.verdict.tag(),
+            r.name,
+            r.page_count,
+            note
+        );
+        let shown: Vec<&PageReport> = if verbose {
+            r.pages.iter().collect()
+        } else {
+            r.flagged_pages().collect()
+        };
+        for p in shown {
+            if p.issues.is_empty() {
+                println!("    {} — ok", p.file);
+            } else {
+                for issue in &p.issues {
+                    println!("    {} — {}", p.file, issue.describe());
+                }
+            }
+        }
+    }
+
+    println!(
+        "\nSummary: {} complete, {} incomplete, {} unknown",
+        summary.complete, summary.incomplete, summary.unknown
+    );
+
+    let queue: Vec<&str> = reports
+        .iter()
+        .filter(|r| r.verdict != Verdict::Complete)
+        .map(|r| r.name.as_str())
+        .collect();
+    if queue.is_empty() {
+        println!("Review queue: empty — every document is verified complete.");
+    } else {
+        println!("Review queue (needs a human): {}", queue.join(", "));
+    }
+}
