@@ -10,8 +10,8 @@ It returns a conservative three-state verdict and a human review queue — and i
 | Verdict | Meaning |
 |---|---|
 | `INCOMPLETE` | A concrete defect was found — the scan is not a faithful capture. |
-| `UNKNOWN` | No defect found, but completeness is not *proven* (e.g. a page could still be missing). The honest default for a clean scan. |
-| `COMPLETE` | Positive proof the scan is whole. Reserved for page-sequence verification (roadmap). |
+| `UNKNOWN` | No defect found, but completeness is not *proven* (page numbers unreadable, OCR off, or only some pages numbered). The honest default for a clean but unverifiable scan. |
+| `COMPLETE` | Positive proof the scan is whole: every page is numbered, the numbers are contiguous, and they agree with any stated total (`von Y`). |
 
 Most tools stop at "extract the text" or "archive it". `pagecheck` owns the
 step everyone skips: the **verification gate between scanning and archiving**.
@@ -26,9 +26,32 @@ extract, OCR, or file; it decides what a human needs to look at.
 - **Duplicate pages** — a double feed (the same sheet captured twice), via a
   256-bit average hash.
 
-Everything runs locally over a whole batch, with no model and no network — it
-ships as a single Rust binary, which matters when it has to run on a client's
-machine.
+These run locally over a whole batch, with no model and no network.
+
+## Page-number verification (the `COMPLETE` check)
+
+A scan with no detected defects is still only `UNKNOWN` — a page could silently
+be missing. To reach `COMPLETE`, pagecheck reads the page numbers from each
+page's header/footer and proves the sequence is whole. It understands German
+archival forms: `Seite 3 von 12`, `Seite 3/12`, `Blatt 3`, `S. 3`,
+dash-wrapped `- 3 -`, and roman numerals.
+
+- A contiguous run across **every** page (matching any stated `von Y`) → `COMPLETE`.
+- A numbering gap, or fewer pages than the stated total → `INCOMPLETE`.
+- Numbers unreadable / partial → stays `UNKNOWN`.
+
+This step is **optional** and uses the external [`tesseract`](https://github.com/tesseract-ocr/tesseract)
+CLI (`-l deu`). If tesseract is not installed, pagecheck says so and simply
+never emits `COMPLETE` — it does not guess.
+
+```bash
+# macOS
+brew install tesseract tesseract-lang   # includes the 'deu' model
+```
+
+The core binary has **no build-time system dependency** — tesseract is only
+needed at runtime, and only for this check. That keeps `pagecheck` a single
+Rust binary you can drop on a client's machine.
 
 ## Usage
 
@@ -38,6 +61,8 @@ pagecheck /path/to/scans
 pagecheck /path/to/scans --json        # machine-readable, for pipelines
 pagecheck /path/to/scans --verbose     # list every page, not just flagged ones
 pagecheck /path/to/scans --min-side-px 1500
+pagecheck /path/to/scans --lang eng    # OCR language for page numbers (default: deu)
+pagecheck /path/to/scans --no-ocr      # skip page-number OCR entirely
 ```
 
 Try it with generated fixtures:
@@ -64,11 +89,12 @@ Review queue (needs a human): Akte-001, Akte-002, Akte-003
 
 ## Roadmap
 
-- **Page-number verification** (OCR, German-aware: `Seite X von Y`, `Blatt X`,
-  roman numerals) — the check that unlocks a real `COMPLETE` verdict.
-- **Document-boundary detection** for mixed batch scans.
-- **PDF input** (classify text-vs-scanned via an existing extractor, then run
-  the same gate).
+- ~~Page-number verification (German-aware) — unlocks `COMPLETE`~~ ✅ done.
+- **Document-boundary detection** for mixed batch scans (where one document
+  ends and the next begins).
+- **PDF input** (classify text-vs-scanned via an existing extractor such as
+  `firecrawl/pdf-inspector`, then run the same gate).
+- **Deskew / rotation** detection.
 
 ---
 

@@ -8,6 +8,7 @@
 mod checks;
 mod document;
 mod model;
+mod pagenum;
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +18,7 @@ use serde::Serialize;
 
 use checks::Thresholds;
 use model::{DocumentReport, Issue, PageReport, Verdict};
+use pagenum::{ParsedPage, SequenceResult};
 
 #[derive(Parser)]
 #[command(
@@ -37,6 +39,12 @@ struct Cli {
     /// Minimum acceptable pixel count on the short side of a page.
     #[arg(long, value_name = "PX")]
     min_side_px: Option<u32>,
+    /// OCR language for page-number detection (tesseract code, e.g. deu, eng).
+    #[arg(long, default_value = "deu")]
+    lang: String,
+    /// Skip page-number OCR entirely (no COMPLETE verdict is then possible).
+    #[arg(long)]
+    no_ocr: bool,
 }
 
 #[derive(Serialize)]
@@ -62,10 +70,20 @@ fn main() -> Result<()> {
         thresholds.min_side_px = px;
     }
 
+    let ocr_enabled = !cli.no_ocr && pagenum::tesseract_available();
+    if !cli.no_ocr && !ocr_enabled {
+        eprintln!(
+            "note: tesseract not found — page numbers unchecked, so no COMPLETE \
+             verdicts. Install tesseract + the '{}' language data to enable.",
+            cli.lang
+        );
+    }
+    let ocr = ocr_enabled.then_some(cli.lang.as_str());
+
     let docs = document::discover(&cli.path)?;
     let reports: Vec<DocumentReport> = docs
         .iter()
-        .map(|d| check_document(d, &thresholds))
+        .map(|d| check_document(d, &thresholds, ocr))
         .collect();
 
     let summary = Summary {
@@ -92,20 +110,34 @@ fn count(reports: &[DocumentReport], v: Verdict) -> usize {
     reports.iter().filter(|r| r.verdict == v).count()
 }
 
-/// Inspect every page of a document, then run the cross-page duplicate pass.
-fn check_document(doc: &document::Document, t: &Thresholds) -> DocumentReport {
+/// Inspect every page of a document, then run the cross-page duplicate pass
+/// and the page-number sequence analysis.
+fn check_document(doc: &document::Document, t: &Thresholds, ocr: Option<&str>) -> DocumentReport {
     let mut pages = Vec::with_capacity(doc.pages.len());
     let mut hashes = Vec::with_capacity(doc.pages.len());
+    let mut labels = Vec::with_capacity(doc.pages.len());
     for page_path in &doc.pages {
-        let (report, hash) = check_page(page_path, t);
+        let (report, hash, label) = check_page(page_path, t, ocr);
         pages.push(report);
         hashes.push(hash);
+        labels.push(label);
     }
     mark_duplicates(&mut pages, &hashes, t);
-    DocumentReport::new(doc.name.clone(), pages)
+
+    let sequence = match ocr {
+        Some(_) => pagenum::analyze_sequence(&labels),
+        None => SequenceResult::Unverified {
+            reason: "page-number OCR disabled (--no-ocr or tesseract missing)".into(),
+        },
+    };
+    DocumentReport::new(doc.name.clone(), pages, sequence)
 }
 
-fn check_page(path: &Path, t: &Thresholds) -> (PageReport, Option<[u64; 4]>) {
+fn check_page(
+    path: &Path,
+    t: &Thresholds,
+    ocr: Option<&str>,
+) -> (PageReport, Option<[u64; 4]>, Option<ParsedPage>) {
     let file = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -122,6 +154,7 @@ fn check_page(path: &Path, t: &Thresholds) -> (PageReport, Option<[u64; 4]>) {
                         reason: e.to_string(),
                     }],
                 },
+                None,
                 None,
             );
         }
@@ -152,7 +185,17 @@ fn check_page(path: &Path, t: &Thresholds) -> (PageReport, Option<[u64; 4]>) {
     } else {
         Some(checks::average_hash(&img))
     };
-    (PageReport { file, issues }, hash)
+
+    // Read the page number from the header/footer bands, when OCR is enabled.
+    // A blank page carries no number — don't bother.
+    let label = if blank.is_some() {
+        None
+    } else {
+        ocr.and_then(|lang| pagenum::ocr_page(&img, lang))
+            .and_then(|text| pagenum::parse_page_label(&text))
+    };
+
+    (PageReport { file, issues }, hash, label)
 }
 
 /// Flag each page that is near-identical to an earlier page in the document.
@@ -186,6 +229,7 @@ fn print_text(reports: &[DocumentReport], summary: &Summary, verbose: bool) {
             r.page_count,
             note
         );
+        println!("    · pages: {}", r.sequence.reason());
         let shown: Vec<&PageReport> = if verbose {
             r.pages.iter().collect()
         } else {
