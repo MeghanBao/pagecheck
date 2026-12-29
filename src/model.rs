@@ -48,6 +48,8 @@ pub enum Issue {
     PossibleCrop { edges: Vec<String> },
     /// This page is visually (near-)identical to another — likely a double feed.
     Duplicate { of: String },
+    /// The page is rotated/skewed beyond the acceptable angle.
+    Skewed { degrees: f32 },
     /// The file could not be decoded as an image.
     Unreadable { reason: String },
 }
@@ -71,6 +73,7 @@ impl Issue {
                 format!("possible crop at {} edge(s)", edges.join("+"))
             }
             Issue::Duplicate { of } => format!("duplicate of {of}"),
+            Issue::Skewed { degrees } => format!("skewed {degrees:+.1}°"),
             Issue::Unreadable { reason } => format!("unreadable: {reason}"),
         }
     }

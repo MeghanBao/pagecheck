@@ -19,11 +19,25 @@ pub struct Document {
     pub pages: Vec<PathBuf>,
 }
 
-fn is_image(path: &Path) -> bool {
+/// How (and whether) to rasterise PDFs. `None` disables PDF handling.
+pub struct PdfCtx<'a> {
+    pub tmp_root: &'a Path,
+    pub dpi: u32,
+}
+
+fn has_ext(path: &Path, exts: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|e| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .map(|e| exts.contains(&e.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+fn is_image(path: &Path) -> bool {
+    has_ext(path, IMAGE_EXTS)
+}
+
+fn is_pdf(path: &Path) -> bool {
+    has_ext(path, &["pdf"])
 }
 
 fn image_files_in(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -46,6 +60,16 @@ fn sub_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
+fn pdf_files_in(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && is_pdf(p))
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
 fn file_key(p: &Path) -> String {
     p.file_name()
         .and_then(|n| n.to_str())
@@ -53,33 +77,81 @@ fn file_key(p: &Path) -> String {
         .to_string()
 }
 
-/// Discover the documents under `root`.
-pub fn discover(root: &Path) -> Result<Vec<Document>> {
+fn name_of(p: &Path) -> String {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("(unnamed)")
+        .to_string()
+}
+
+/// Rasterise a PDF into a document, or skip it (with a note) when PDF support
+/// is unavailable. `index` keeps each PDF's temp pages in a separate folder.
+fn pdf_document(pdf: &Path, ctx: Option<&PdfCtx>, index: usize) -> Result<Option<Document>> {
+    let Some(ctx) = ctx else {
+        eprintln!(
+            "note: skipping {} — pdftoppm not found; install poppler to check PDFs.",
+            pdf.display()
+        );
+        return Ok(None);
+    };
+    let out = ctx.tmp_root.join(format!("pdf-{index}"));
+    let pages = crate::pdf::rasterize(pdf, &out, ctx.dpi)?;
+    Ok(Some(Document {
+        name: name_of(pdf),
+        pages,
+    }))
+}
+
+/// Discover the documents under `root`. `root` may be a directory or a single
+/// PDF/image file. `pdf` enables PDF rasterisation when present.
+pub fn discover(root: &Path, pdf: Option<&PdfCtx>) -> Result<Vec<Document>> {
+    if root.is_file() {
+        if is_pdf(root) {
+            return Ok(pdf_document(root, pdf, 0)?.into_iter().collect());
+        }
+        if is_image(root) {
+            return Ok(vec![Document {
+                name: name_of(root),
+                pages: vec![root.to_path_buf()],
+            }]);
+        }
+        anyhow::bail!("{} is not a PDF or image", root.display());
+    }
     anyhow::ensure!(root.is_dir(), "{} is not a directory", root.display());
 
     let dirs = sub_dirs(root)?;
-    if dirs.is_empty() {
-        let pages = image_files_in(root)?;
-        let name = root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("(root)")
-            .to_string();
-        return Ok(vec![Document { name, pages }]);
+    let pdfs = pdf_files_in(root)?;
+
+    // A plain folder of page images (no sub-folders, no PDFs) is one document.
+    if dirs.is_empty() && pdfs.is_empty() {
+        return Ok(vec![Document {
+            name: name_of(root),
+            pages: image_files_in(root)?,
+        }]);
     }
 
     let mut docs = Vec::new();
     for d in dirs {
         let pages = image_files_in(&d)?;
-        if pages.is_empty() {
-            continue;
+        if !pages.is_empty() {
+            docs.push(Document {
+                name: name_of(&d),
+                pages,
+            });
         }
-        let name = d
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("(unnamed)")
-            .to_string();
-        docs.push(Document { name, pages });
+    }
+    for (i, p) in pdfs.iter().enumerate() {
+        if let Some(doc) = pdf_document(p, pdf, i)? {
+            docs.push(doc);
+        }
+    }
+    // Loose images sitting alongside sub-folders / PDFs are their own document.
+    let loose = image_files_in(root)?;
+    if !loose.is_empty() {
+        docs.push(Document {
+            name: name_of(root),
+            pages: loose,
+        });
     }
     Ok(docs)
 }

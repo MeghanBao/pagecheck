@@ -25,6 +25,7 @@ extract, OCR, or file; it decides what a human needs to look at.
 - **Possible crop** — content bleeding into an image edge.
 - **Duplicate pages** — a double feed (the same sheet captured twice), via a
   256-bit average hash.
+- **Skew** — pages rotated beyond a threshold, via projection-profile analysis.
 
 These run locally over a whole batch, with no model and no network.
 
@@ -63,6 +64,8 @@ pagecheck /path/to/scans --verbose     # list every page, not just flagged ones
 pagecheck /path/to/scans --min-side-px 1500
 pagecheck /path/to/scans --lang eng    # OCR language for page numbers (default: deu)
 pagecheck /path/to/scans --no-ocr      # skip page-number OCR entirely
+pagecheck /path/to/scans --split       # split a batch into separate documents
+pagecheck scan.pdf                     # a PDF is rasterised and checked too
 ```
 
 Try it with generated fixtures:
@@ -87,14 +90,33 @@ Summary: 0 complete, 2 incomplete, 1 unknown
 Review queue (needs a human): Akte-001, Akte-002, Akte-003
 ```
 
+## Batch splitting (`--split`)
+
+When one folder holds several documents back-to-back, `--split` divides it at
+two reliable signals: **blank separator pages** (consumed as dividers) and
+**page-number resets** (an arabic `1` after a higher number — needs OCR). It is
+heuristic and opt-in; each resulting document is reported separately.
+
+## PDF input
+
+Point pagecheck at a `.pdf` (or a folder containing PDFs) and each is
+rasterised and run through the same gate. Like OCR, this is **optional and
+external**: it shells out to poppler's `pdftoppm` rather than linking a PDF
+engine, so the core stays a single dependency-free binary. No `pdftoppm` → PDFs
+are skipped with a note.
+
+```bash
+brew install poppler   # provides pdftoppm
+```
+
 ## Roadmap
 
-- ~~Page-number verification (German-aware) — unlocks `COMPLETE`~~ ✅ done.
-- **Document-boundary detection** for mixed batch scans (where one document
-  ends and the next begins).
-- **PDF input** (classify text-vs-scanned via an existing extractor such as
-  `firecrawl/pdf-inspector`, then run the same gate).
-- **Deskew / rotation** detection.
+- ~~Page-number verification (German-aware) — unlocks `COMPLETE`~~ ✅
+- ~~Document-boundary detection for batch scans~~ ✅
+- ~~PDF input~~ ✅
+- ~~Deskew / rotation detection~~ ✅
+- Text-vs-scanned PDF classification (skip the gate on born-digital PDFs).
+- Confidence scores on each finding.
 
 ---
 

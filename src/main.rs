@@ -9,6 +9,8 @@ mod checks;
 mod document;
 mod model;
 mod pagenum;
+mod pdf;
+mod split;
 
 use std::path::{Path, PathBuf};
 
@@ -45,6 +47,10 @@ struct Cli {
     /// Skip page-number OCR entirely (no COMPLETE verdict is then possible).
     #[arg(long)]
     no_ocr: bool,
+    /// Treat each input folder as a batch and split it into separate documents
+    /// at blank separator pages and page-number resets (heuristic).
+    #[arg(long)]
+    split: bool,
 }
 
 #[derive(Serialize)]
@@ -80,11 +86,26 @@ fn main() -> Result<()> {
     }
     let ocr = ocr_enabled.then_some(cli.lang.as_str());
 
-    let docs = document::discover(&cli.path)?;
+    // PDF rasterisation is optional (poppler's pdftoppm); temp pages live under
+    // a per-run directory that we remove at the end.
+    let tmp_root = std::env::temp_dir().join(format!("pagecheck-{}", std::process::id()));
+    let pdf_ctx = if pdf::pdftoppm_available() {
+        std::fs::create_dir_all(&tmp_root).ok();
+        Some(document::PdfCtx {
+            tmp_root: &tmp_root,
+            dpi: 200,
+        })
+    } else {
+        None
+    };
+
+    let docs = document::discover(&cli.path, pdf_ctx.as_ref())?;
     let reports: Vec<DocumentReport> = docs
         .iter()
-        .map(|d| check_document(d, &thresholds, ocr))
+        .flat_map(|d| check_document(d, &thresholds, ocr, cli.split))
         .collect();
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
 
     let summary = Summary {
         complete: count(&reports, Verdict::Complete),
@@ -110,9 +131,25 @@ fn count(reports: &[DocumentReport], v: Verdict) -> usize {
     reports.iter().filter(|r| r.verdict == v).count()
 }
 
-/// Inspect every page of a document, then run the cross-page duplicate pass
-/// and the page-number sequence analysis.
-fn check_document(doc: &document::Document, t: &Thresholds, ocr: Option<&str>) -> DocumentReport {
+/// Sequence verdict for a set of page labels, respecting whether OCR ran.
+fn sequence_for(ocr: Option<&str>, labels: &[Option<ParsedPage>]) -> SequenceResult {
+    match ocr {
+        Some(_) => pagenum::analyze_sequence(labels),
+        None => SequenceResult::Unverified {
+            reason: "page-number OCR disabled (--no-ocr or tesseract missing)".into(),
+        },
+    }
+}
+
+/// Inspect every page of a document, run the cross-page duplicate pass, then
+/// either emit one report or — in `--split` mode — split the batch into the
+/// documents it contains and report on each.
+fn check_document(
+    doc: &document::Document,
+    t: &Thresholds,
+    ocr: Option<&str>,
+    split: bool,
+) -> Vec<DocumentReport> {
     let mut pages = Vec::with_capacity(doc.pages.len());
     let mut hashes = Vec::with_capacity(doc.pages.len());
     let mut labels = Vec::with_capacity(doc.pages.len());
@@ -124,13 +161,27 @@ fn check_document(doc: &document::Document, t: &Thresholds, ocr: Option<&str>) -
     }
     mark_duplicates(&mut pages, &hashes, t);
 
-    let sequence = match ocr {
-        Some(_) => pagenum::analyze_sequence(&labels),
-        None => SequenceResult::Unverified {
-            reason: "page-number OCR disabled (--no-ocr or tesseract missing)".into(),
-        },
-    };
-    DocumentReport::new(doc.name.clone(), pages, sequence)
+    if !split {
+        let sequence = sequence_for(ocr, &labels);
+        return vec![DocumentReport::new(doc.name.clone(), pages, sequence)];
+    }
+
+    let blanks: Vec<bool> = pages
+        .iter()
+        .map(|p| p.issues.iter().any(|i| matches!(i, Issue::Blank { .. })))
+        .collect();
+    let segments = split::segment_boundaries(&labels, &blanks);
+    segments
+        .iter()
+        .enumerate()
+        .map(|(k, idxs)| {
+            let seg_pages: Vec<PageReport> = idxs.iter().map(|&i| pages[i].clone()).collect();
+            let seg_labels: Vec<Option<ParsedPage>> =
+                idxs.iter().map(|&i| labels[i].clone()).collect();
+            let sequence = sequence_for(ocr, &seg_labels);
+            DocumentReport::new(format!("{} [{}]", doc.name, k + 1), seg_pages, sequence)
+        })
+        .collect()
 }
 
 fn check_page(
@@ -178,6 +229,12 @@ fn check_page(
     let edges = checks::crop_edges(&gray, t);
     if !edges.is_empty() {
         issues.push(Issue::PossibleCrop { edges });
+    }
+    if blank.is_none() {
+        let skew = checks::skew_angle(&gray, t.ink_level);
+        if skew.abs() > t.max_skew_deg {
+            issues.push(Issue::Skewed { degrees: skew });
+        }
     }
 
     let hash = if blank.is_some() {

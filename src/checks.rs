@@ -22,6 +22,8 @@ pub struct Thresholds {
     /// Hamming distance (over the 256-bit aHash) at/below which two pages are
     /// treated as duplicates.
     pub dup_max_distance: u32,
+    /// Absolute skew angle (degrees) above which a page is flagged.
+    pub max_skew_deg: f32,
 }
 
 impl Default for Thresholds {
@@ -33,6 +35,7 @@ impl Default for Thresholds {
             edge_band: 0.012,
             edge_ink_ratio: 0.25,
             dup_max_distance: 10,
+            max_skew_deg: 2.0,
         }
     }
 }
@@ -130,6 +133,55 @@ pub fn hash_distance(a: &[u64; 4], b: &[u64; 4]) -> u32 {
     a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum()
 }
 
+/// Estimate page skew (degrees) via the projection-profile method: the shear
+/// angle at which dark pixels pile into the fewest rows (text lines aligning)
+/// maximises the sum of squared row counts. Positive = content rotated so the
+/// right side sits lower. Dependency-free and resampling-free.
+pub fn skew_angle(gray: &GrayImage, ink_level: u8) -> f32 {
+    // Downscale for speed; skew is a global property, fine detail is not needed.
+    let target_w = 500u32.min(gray.width().max(1));
+    let scale = target_w as f32 / gray.width().max(1) as f32;
+    let target_h = ((gray.height() as f32 * scale) as u32).max(1);
+    let small = image::imageops::resize(
+        gray,
+        target_w,
+        target_h,
+        image::imageops::FilterType::Triangle,
+    );
+
+    let dark: Vec<(f32, f32)> = small
+        .enumerate_pixels()
+        .filter(|(_, _, p)| p.0[0] < ink_level)
+        .map(|(x, y, _)| (x as f32, y as f32))
+        .collect();
+    // Too little ink to judge (blank / near-blank).
+    if dark.len() < 50 {
+        return 0.0;
+    }
+
+    let h = target_h as usize;
+    let mut best_angle = 0.0f32;
+    let mut best_score = f32::MIN;
+    let mut deg = -8.0f32;
+    while deg <= 8.0 {
+        let tan = deg.to_radians().tan();
+        let mut hist = vec![0u32; h + 1];
+        for &(x, y) in &dark {
+            let row = (y - x * tan).round();
+            if row >= 0.0 && (row as usize) < hist.len() {
+                hist[row as usize] += 1;
+            }
+        }
+        let score: f32 = hist.iter().map(|&c| (c as f32) * (c as f32)).sum();
+        if score > best_score {
+            best_score = score;
+            best_angle = deg;
+        }
+        deg += 0.25;
+    }
+    best_angle
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,5 +221,36 @@ mod tests {
             }
         }
         assert!(crop_edges(&g, &Thresholds::default()).contains(&"bottom".to_string()));
+    }
+
+    #[test]
+    fn horizontal_lines_have_no_skew() {
+        let mut g = white(400, 400);
+        for &y0 in &[80u32, 160, 240, 320] {
+            for x in 0..400 {
+                for dy in 0..3 {
+                    g.put_pixel(x, y0 + dy, Luma([20]));
+                }
+            }
+        }
+        assert!(skew_angle(&g, 200).abs() <= 1.0);
+    }
+
+    #[test]
+    fn slanted_lines_are_detected_as_skew() {
+        let mut g = white(400, 400);
+        for &y0 in &[80u32, 160, 240] {
+            for x in 0..400 {
+                let y = y0 as i32 + (x as f32 * 0.12).round() as i32;
+                for dy in 0..3 {
+                    let yy = y + dy;
+                    if yy >= 0 && (yy as u32) < 400 {
+                        g.put_pixel(x, yy as u32, Luma([20]));
+                    }
+                }
+            }
+        }
+        let a = skew_angle(&g, 200);
+        assert!(a > 3.0, "expected clear positive skew, got {a}");
     }
 }
